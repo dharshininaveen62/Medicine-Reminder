@@ -1,0 +1,548 @@
+#pragma config FOSC   = INTRC_NOCLKOUT // Internal oscillator, I/O on OSC1/OSC2
+#pragma config WDTE   = OFF            // Watchdog Timer disabled
+#pragma config PWRTE  = ON             // Power-up Timer enabled
+#pragma config MCLRE  = ON             // RE3/MCLR pin is MCLR
+#pragma config CP     = OFF            // No code protection
+#pragma config CPD    = OFF            // No data code protection
+#pragma config BOREN  = OFF            // Brown-out reset disabled
+#pragma config IESO   = ON             // Internal/External switchover enabled
+#pragma config FCMEN  = ON             // Fail-safe clock monitor enabled
+#pragma config LVP    = OFF            // Low voltage programming disabled
+
+#pragma config BOR4V  = BOR40V         // Brown-out at 4.0V
+#pragma config WRT    = OFF            // Flash self-write protection off
+
+#include <xc.h>
+
+#define _XTAL_FREQ 4000000UL
+#define LCD_RS   RE0
+#define LCD_EN   RE1
+#define LED      RC0
+#define BUZZER   RC1
+#define BUTTON   RB0            
+
+#define ON_DURATION_SEC     5UL     
+#define WAIT_DURATION_SEC   120UL   
+#define TOTAL_REMINDERS     4       
+
+unsigned char rtcSec, rtcMin, rtcHour, rtcDay, rtcDate, rtcMonth, rtcYear;
+unsigned char alarmHour = 0xFF;   
+unsigned char alarmMin  = 0;
+unsigned char alarmSec  = 0;
+
+unsigned char alarmActive = 0;   
+unsigned char alarmTriggeredThisMinute = 0;
+
+#define REMINDER_IDLE       0   // no reminder in progress
+#define REMINDER_ON         1   // LED/buzzer ON for ON_DURATION_SEC
+#define REMINDER_WAIT       2   // LED/buzzer OFF, waiting WAIT_DURATION_SEC
+#define REMINDER_DONE_WAIT  3   // all pulses used up, waiting for button only
+
+unsigned char reminderState = REMINDER_IDLE;
+unsigned char reminderCount = 0;             // pulses fired so far (1..TOTAL_REMINDERS)
+unsigned char phaseStartHour, phaseStartMin, phaseStartSec; // RTC time when current phase began
+
+void ShortDelay(unsigned int count)
+{
+    while (count--);
+}
+
+unsigned char BCDtoDec(unsigned char bcd)
+{
+    return ((bcd >> 4) * 10) + (bcd & 0x0F);
+}
+
+unsigned char DecToBCD(unsigned char dec)
+{
+    return ((dec / 10) << 4) | (dec % 10);
+}
+
+unsigned long TimeDiffSeconds(unsigned char startH, unsigned char startM, unsigned char startS,
+                               unsigned char curH,   unsigned char curM,   unsigned char curS)
+{
+    long startTotal = (long)startH * 3600 + (long)startM * 60 + startS;
+    long curTotal   = (long)curH   * 3600 + (long)curM   * 60 + curS;
+    long diff = curTotal - startTotal;
+
+    if (diff < 0)
+        diff += 86400L;   // wrapped past midnight
+
+    return (unsigned long)diff;
+}
+
+
+void LCD_Pulse(void)
+{
+    LCD_EN = 1;
+    ShortDelay(50);
+    LCD_EN = 0;
+    ShortDelay(50);
+}
+
+void LCD_Command(char cmd)
+{
+    LCD_RS = 0;
+    PORTD = (PORTD & 0x0F) | (cmd & 0xF0);         
+    LCD_Pulse();
+    PORTD = (PORTD & 0x0F) | ((cmd << 4) & 0xF0);
+    LCD_Pulse();
+
+    if (cmd == 0x01 || cmd == 0x02)
+        __delay_ms(2);   // clear / home need extra time    
+}
+
+void LCD_Data(char data)
+{
+    LCD_RS = 1;
+    PORTD = (PORTD & 0x0F) | (data & 0xF0);
+    LCD_Pulse();
+    PORTD = (PORTD & 0x0F) | ((data << 4) & 0xF0);
+    LCD_Pulse();
+}
+
+void LCD_String(char *str)
+{
+    while (*str)
+    {
+        LCD_Data(*str++);
+    }
+}
+
+void LCD_Init(void)
+{
+    __delay_ms(20);           
+    LCD_Command(0x02);        
+    LCD_Command(0x28);        
+    LCD_Command(0x0C);        
+    LCD_Command(0x06);        
+    LCD_Command(0x01);        
+}
+
+void I2C_Init(void)
+{
+    TRISC3 = 1;                
+    TRISC4 = 1;
+
+    SSPCON  = 0x28;            
+    SSPSTAT = 0x80;            
+    SSPADD  = 9;              
+}
+
+void I2C_Start(void)
+{
+    SEN = 1;
+    while (SSPIF == 0);
+    SSPIF = 0;
+}
+
+void I2C_RepeatStart(void)
+{
+    RSEN = 1;
+    while (SSPIF == 0);
+    SSPIF = 0;
+}
+
+void I2C_Stop(void)
+{
+    PEN = 1;
+    while (SSPIF == 0);
+    SSPIF = 0;
+}
+
+void I2C_Write(char data)
+{
+    SSPBUF = data;
+    while (BF == 1);
+    while (SSPIF == 0);
+    SSPIF = 0;
+}
+
+char I2C_Read(char ack)
+{
+    char data;
+    RCEN = 1;
+    while (BF == 0);
+    data = SSPBUF;
+    ACKDT = ack;               
+    ACKEN = 1;
+    while (SSPIF == 0);
+    SSPIF = 0;
+    return data;
+}
+
+
+void RTC_SetDefault(void)
+{
+    I2C_Start();
+    I2C_Write(0xD0);   // DS1307 write address
+    I2C_Write(0x00);   // start at seconds register
+    I2C_Write(0x00);   // seconds, CH bit = 0 -> oscillator enabled
+    I2C_Write(0x00);   // minutes
+    I2C_Write(0x10);   // hours (BCD, 24h mode)
+    I2C_Write(0x01);   // day
+    I2C_Write(0x01);   // date
+    I2C_Write(0x01);   // month
+    I2C_Write(0x00);   // year
+    I2C_Stop();
+}
+
+void RTC_CheckAndInit(void)
+{
+    unsigned char sec;
+
+    I2C_Start();
+    I2C_Write(0xD0);
+    I2C_Write(0x00);
+    I2C_RepeatStart();
+    I2C_Write(0xD1);
+    sec = I2C_Read(1);
+    I2C_Stop();
+
+    if (sec & 0x80)           
+    {
+        RTC_SetDefault();
+    }
+}
+
+void RTC_Read(void)
+{
+    I2C_Start();
+    I2C_Write(0xD0);
+    I2C_Write(0x00);
+    I2C_RepeatStart();
+    I2C_Write(0xD1);
+
+    rtcSec   = I2C_Read(0);
+    rtcMin   = I2C_Read(0);
+    rtcHour  = I2C_Read(0);
+    rtcDay   = I2C_Read(0);
+    rtcDate  = I2C_Read(0);
+    rtcMonth = I2C_Read(0);
+    rtcYear  = I2C_Read(1);
+
+    I2C_Stop();
+
+    rtcSec  &= 0x7F;   
+    rtcHour &= 0x3F;   
+}
+
+void RTC_Display(void)
+{
+    LCD_Command(0x80);    
+    LCD_Data(((rtcHour  & 0xF0) >> 4) + '0');
+    LCD_Data((rtcHour   & 0x0F) + '0');
+    LCD_Data(':');
+    LCD_Data(((rtcMin   & 0xF0) >> 4) + '0');
+    LCD_Data((rtcMin    & 0x0F) + '0');
+    LCD_Data(':');
+    LCD_Data(((rtcSec   & 0xF0) >> 4) + '0');
+    LCD_Data((rtcSec    & 0x0F) + '0');
+    LCD_Data(' ');
+    LCD_Data(' ');
+
+    LCD_Command(0xC0);   
+    LCD_Data(((rtcDate  & 0xF0) >> 4) + '0');
+    LCD_Data((rtcDate   & 0x0F) + '0');
+    LCD_Data('/');
+    LCD_Data(((rtcMonth & 0xF0) >> 4) + '0');
+    LCD_Data((rtcMonth  & 0x0F) + '0');
+    LCD_Data('/');
+    LCD_Data(((rtcYear  & 0xF0) >> 4) + '0');
+    LCD_Data((rtcYear   & 0x0F) + '0');
+}
+
+char Keypad_Scan_Raw(void);   
+
+char Keypad_Scan(void)
+{
+    char key = 0;
+
+    // Row 1
+    RA0 = 1; RA1 = 0; RA2 = 0;
+    if      (RA3) key = '1';
+    else if (RA4) key = '4';
+    else if (RA5) key = '7';
+    else if (RA6) key = '*';
+
+    // Row 2
+    if (!key)
+    {
+        RA0 = 0; RA1 = 1; RA2 = 0;
+        if      (RA3) key = '2';
+        else if (RA4) key = '5';
+        else if (RA5) key = '8';
+        else if (RA6) key = '0';
+    }
+
+    // Row 3
+    if (!key)
+    {
+        RA0 = 0; RA1 = 0; RA2 = 1;
+        if      (RA3) key = '3';
+        else if (RA4) key = '6';
+        else if (RA5) key = '9';
+        else if (RA6) key = '#';
+    }
+
+    if (key)
+    {
+        __delay_ms(20);                 // debounce
+        while (Keypad_Scan_Raw());      // wait for key release
+    }
+
+    return key;
+}
+
+char Keypad_Scan_Raw(void)
+{
+    char pressed = 0;
+
+    RA0 = 1; RA1 = 0; RA2 = 0;
+    if (RA3 || RA4 || RA5 || RA6) pressed = 1;
+
+    RA0 = 0; RA1 = 1; RA2 = 0;
+    if (RA3 || RA4 || RA5 || RA6) pressed = 1;
+
+    RA0 = 0; RA1 = 0; RA2 = 1;
+    if (RA3 || RA4 || RA5 || RA6) pressed = 1;
+
+    return pressed;
+}
+
+void SetReminderTime(void)
+{
+    char buffer[5] = {0, 0, 0, 0, 0};
+    unsigned char idx = 0;
+    char key;
+    unsigned char h, m;
+
+    LCD_Command(0x01);
+    __delay_ms(2);
+    LCD_Command(0x80);
+    LCD_String("Set Time HHMM:");
+    LCD_Command(0xC0);
+
+    while (1)
+    {
+        key = Keypad_Scan();
+
+        if (key == '*')                 // clear entry
+        {
+            idx = 0;
+            buffer[0] = buffer[1] = buffer[2] = buffer[3] = 0;
+            LCD_Command(0xC0);
+            LCD_String("    ");
+            LCD_Command(0xC0);
+        }
+        else if (key == '#')             // confirm entry
+        {
+            if (idx == 4)
+            {
+                h = (buffer[0] - '0') * 10 + (buffer[1] - '0');
+                m = (buffer[2] - '0') * 10 + (buffer[3] - '0');
+
+                if (h <= 23 && m <= 59)
+                {
+                    alarmHour = h;
+                    alarmMin  = m;
+                    alarmSec  = 0;
+
+                    LCD_Command(0x01);
+                    __delay_ms(2);
+                    LCD_Command(0x80);
+                    LCD_String("Reminder Set!");
+                    __delay_ms(1500);
+                }
+                else
+                {
+                    LCD_Command(0x01);
+                    __delay_ms(2);
+                    LCD_Command(0x80);
+                    LCD_String("Invalid Time!");
+                    __delay_ms(1500);
+                }
+            }
+            else
+            {
+                LCD_Command(0x01);
+                __delay_ms(2);
+                LCD_Command(0x80);
+                LCD_String("Enter 4 digits!");
+                __delay_ms(1500);
+            }
+
+            LCD_Command(0x01);
+            __delay_ms(2);
+            return;                       // exit setting mode
+        }
+        else if (key >= '0' && key <= '9' && idx < 4)
+        {
+            buffer[idx] = key;
+            LCD_Data(key);
+            idx++;
+        }
+    }
+}
+
+unsigned char CheckReminder(void)
+{
+    unsigned char curHour = BCDtoDec(rtcHour);
+    unsigned char curMin  = BCDtoDec(rtcMin);
+
+    if (alarmHour == 0xFF)
+        return 0;                        
+
+    if (curHour == alarmHour && curMin == alarmMin)
+    {
+        if (alarmTriggeredThisMinute)
+            return 0;                    
+
+        alarmTriggeredThisMinute = 1;     
+        return 1;
+    }
+    alarmTriggeredThisMinute = 0;
+    return 0;
+}
+
+void Alarm(void)
+{
+    unsigned char curHour = BCDtoDec(rtcHour);
+    unsigned char curMin  = BCDtoDec(rtcMin);
+    unsigned char curSec  = BCDtoDec(rtcSec);
+    unsigned long elapsed;
+
+    if (reminderState != REMINDER_IDLE && BUTTON == 1)
+    {
+        __delay_ms(30);                  
+        if (BUTTON == 1)
+        {
+            LED    = 0;
+            BUZZER = 0;
+            reminderState = REMINDER_IDLE;
+            reminderCount = 0;
+            alarmActive   = 0;
+
+            LCD_Command(0x01);            
+            __delay_ms(2);
+
+            while (BUTTON == 1);          
+        }
+        return;                            
+    }
+
+    switch (reminderState)
+    {
+        case REMINDER_IDLE:
+            if (CheckReminder())           
+            {
+                alarmActive    = 1;
+                reminderCount  = 1;
+                reminderState  = REMINDER_ON;
+
+                phaseStartHour = curHour;
+                phaseStartMin  = curMin;
+                phaseStartSec  = curSec;
+
+                LED    = 1;
+                BUZZER = 1;
+
+                LCD_Command(0x01);
+                __delay_ms(2);
+                LCD_Command(0x80);
+                LCD_String("Take Medicine");
+                LCD_Command(0xC0);
+                LCD_String("Press Button");
+            }
+            break;
+
+        case REMINDER_ON:
+            elapsed = TimeDiffSeconds(phaseStartHour, phaseStartMin, phaseStartSec,
+                                       curHour, curMin, curSec);
+            if (elapsed >= ON_DURATION_SEC)
+            {
+                LED    = 0;
+                BUZZER = 0;
+
+                if (reminderCount >= TOTAL_REMINDERS)
+                {
+                    reminderState = REMINDER_DONE_WAIT;
+                }
+                else
+                {
+                    phaseStartHour = curHour;
+                    phaseStartMin  = curMin;
+                    phaseStartSec  = curSec;
+                    reminderState  = REMINDER_WAIT;
+                }
+            }
+            break;
+
+        case REMINDER_WAIT:
+            elapsed = TimeDiffSeconds(phaseStartHour, phaseStartMin, phaseStartSec,
+                                       curHour, curMin, curSec);
+            if (elapsed >= WAIT_DURATION_SEC)
+            {
+                reminderCount++;
+                phaseStartHour = curHour;
+                phaseStartMin  = curMin;
+                phaseStartSec  = curSec;
+
+                LED    = 1;
+                BUZZER = 1;
+                reminderState = REMINDER_ON;
+            }
+            break;
+
+        case REMINDER_DONE_WAIT:
+           
+            break;
+    }
+}
+
+void System_Init(void)
+{
+    OSCCON = 0x61;             
+    PORTA = PORTB = PORTC = PORTD = PORTE = TRISD = TRISE = 0x00;
+    ANSEL  = 0x00;
+    ANSELH = 0x00;
+    TRISA = 0x78;    
+    TRISB = 0x01;    
+    TRISC = 0x18;        
+
+    LED    = 0;
+    BUZZER = 0;
+}
+void main(void)
+{
+    char key;
+    System_Init();
+    LCD_Init();
+    I2C_Init();
+    RTC_CheckAndInit();     
+    LCD_Command(0x80);
+    LCD_String("MEDICINE");
+    LCD_Command(0xC0);
+    LCD_String("   REMINDER");
+    __delay_ms(3000);
+
+    LCD_Command(0x01);
+    __delay_ms(2);
+
+    while (1)
+    {
+        RTC_Read();     
+
+        if (reminderState == REMINDER_IDLE)
+        {
+            RTC_Display();
+
+            key = Keypad_Scan();
+            if (key == '*')               
+            {
+                SetReminderTime();
+            }
+        }
+
+        Alarm();  
+    }
+}
